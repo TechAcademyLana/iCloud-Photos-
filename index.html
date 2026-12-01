@@ -315,13 +315,20 @@ a.btn{text-decoration:none}
       <div id="keyMsg"></div>
     </section>
     <section>
-      <h2>Model</h2>
+      <h2>Models</h2>
+      <p class="hint">Picking the best photos</p>
       <select id="model">
         <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (good and cheap, default)</option>
         <option value="claude-opus-5-5">Claude Opus 5.5 (sharper eye, about 2x cost)</option>
         <option value="claude-haiku-5-5">Claude Haiku 5.5 (cheapest, rougher picks)</option>
       </select>
-      <p class="hint">Scoring 40 photos, editing the best 15 and coaching you on each with Sonnet costs roughly 30 cents.</p>
+      <p class="hint">Crop, color and coaching</p>
+      <select id="editModel">
+        <option value="claude-opus-5-5">Claude Opus 5.5 (best crops and color, default)</option>
+        <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (about half the cost)</option>
+        <option value="claude-haiku-5-5">Claude Haiku 5.5 (cheapest, rougher edits)</option>
+      </select>
+      <p class="hint">Scoring 40 photos with Sonnet, then editing the best 15 and coaching you on each with Opus, costs roughly 55 cents. All Sonnet is about 30 cents.</p>
     </section>
     <section>
       <h2>Sound like you</h2>
@@ -419,10 +426,12 @@ function renderSpend(){
 }
 
 /* ---------------- Claude API ---------------- */
-async function callClaude({ system, content, schema, effort, maxTokens }){
+const pickModel = () => store.get("model", "claude-sonnet-5-5");
+const editModel = () => store.get("editModel", "claude-opus-5-5");
+async function callClaude({ system, content, schema, effort, maxTokens, model }){
   const key = store.get("key", "");
   if (!key) { openSettings(); throw new Error("Add your API key first."); }
-  const model = store.get("model", "claude-sonnet-5-5");
+  model = model || pickModel();
   const body = {
     model, max_tokens: maxTokens || 16000, system,
     messages: [{ role: "user", content }],
@@ -685,11 +694,12 @@ $("clearPhotos").addEventListener("click", clearPhotos);
 function estimateText(){
   const a = act(); if (!a.length) return "";
   const n = a.filter(p => p.score == null).length;
-  const [pi, po] = PRICES[store.get("model", "claude-sonnet-5-5")] || [2, 10];
+  const [pi, po] = PRICES[pickModel()] || [2, 10];
+  const [ei, eo] = PRICES[editModel()] || [4, 20];
   const batches = Math.ceil(n / BATCH), k = Math.min(BEST, a.filter(p => !p.done).length);
-  const inTok = n * 290 + batches * 900 + Math.min(a.length, 30) * 290 + 600 + k * 3750;
-  const outTok = n * 45 + batches * 1500 + 600 + k * 700;
-  const cost = inTok / 1e6 * pi + outTok / 1e6 * po;
+  const inTok = n * 290 + batches * 900 + Math.min(a.length, 30) * 290 + 600;
+  const outTok = n * 45 + batches * 1500 + 600;
+  const cost = inTok / 1e6 * pi + outTok / 1e6 * po + k * 3750 / 1e6 * ei + k * 700 / 1e6 * eo;
   return "Estimated cost for picking and editing the best " + BEST + ": about $" + Math.max(0.01, cost).toFixed(2);
 }
 
@@ -985,7 +995,7 @@ async function editOne(p, style, keepLoc, edge, name){
   const ans = await callClaude({
     system: "You are a skilled photo retoucher and a patient photography coach who helps one person edit their own travel photos and learn from them.",
     content: [{ type: "text", text: editRules(style) + coachRules() }, { type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } }],
-    schema: withCoach(BATCH_EDIT_SCHEMA), maxTokens: 16000
+    schema: withCoach(BATCH_EDIT_SCHEMA), maxTokens: 16000, model: editModel()
   });
   stopped();
   const P = sanitizeEdit(ans), coach = coachFrom(ans.critique);
@@ -1318,7 +1328,7 @@ async function runEdit(style){
     const content = [{ type: "text", text: prompt }, { type: "image", source: { type: "base64", media_type: "image/jpeg", data: b64 } }];
     const out = await callClaude({
       system: "You are a skilled photo retoucher, a patient photography coach and a good writer who helps one person edit, learn from and post their own travel photos.",
-      content, schema: needCoach ? withCoach(EDIT_SCHEMA) : EDIT_SCHEMA, maxTokens: 16000
+      content, schema: needCoach ? withCoach(EDIT_SCHEMA) : EDIT_SCHEMA, maxTokens: 16000, model: editModel()
     });
     S.claude = sanitizeEdit(out);
     if (needCoach) {
@@ -1698,7 +1708,7 @@ function renderSeenCount(){ const n = Object.keys(S.seen).length; $("seenCount")
 
 /* ---------------- settings ---------------- */
 function openSettings(){
-  $("apiKey").value = store.get("key", ""); $("model").value = store.get("model", "claude-sonnet-5-5");
+  $("apiKey").value = store.get("key", ""); $("model").value = pickModel(); $("editModel").value = editModel();
   $("voice").value = store.get("voice", ""); $("keyMsg").innerHTML = ""; renderSpend();
   $("settings").classList.add("show");
 }
@@ -1708,19 +1718,20 @@ function keepKey(){
 }
 function closeSettings(){
   keepKey();
-  store.set("model", $("model").value); store.set("voice", $("voice").value);
+  store.set("model", $("model").value); store.set("editModel", $("editModel").value); store.set("voice", $("voice").value);
   $("settings").classList.remove("show"); refreshKeyBanner(); $("rankEstimate").textContent = estimateText();
 }
 function refreshKeyBanner(){ show("needKey", !store.get("key", "")); }
 $("openSettings").onclick = openSettings; $("needKeyBtn").onclick = openSettings; $("closeSettings").onclick = closeSettings;
 $("model").onchange = () => store.set("model", $("model").value);
+$("editModel").onchange = () => store.set("editModel", $("editModel").value);
 $("voice").onchange = () => store.set("voice", $("voice").value);
 $("forgetKey").onclick = () => { store.del("key"); idb().then(db => db.transaction("kv", "readwrite").objectStore("kv").delete("key")).catch(() => {}); $("apiKey").value = ""; $("keyMsg").innerHTML = '<div class="ok">Key removed from this phone.</div>'; refreshKeyBanner(); };
 $("resetSpend").onclick = () => { store.set("spend", 0); store.set("tokIn", 0); store.set("tokOut", 0); renderSpend(); };
 $("saveKey").onclick = async () => {
   const k = $("apiKey").value.trim();
   if (!/^sk-ant-/.test(k)) { $("keyMsg").innerHTML = '<div class="err">That doesn\'t look like a Claude API key. It starts with sk-ant-</div>'; return; }
-  store.set("key", k); backupKey(k); store.set("model", $("model").value);
+  store.set("key", k); backupKey(k); store.set("model", $("model").value); store.set("editModel", $("editModel").value);
   $("keyMsg").innerHTML = '<div class="hint">Testing…</div>';
   try {
     const out = await callClaude({ system: "Reply with JSON only.", content: [{ type: "text", text: "Say ok." }],
