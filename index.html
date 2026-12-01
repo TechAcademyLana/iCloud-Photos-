@@ -145,7 +145,7 @@ a.btn{text-decoration:none}
     <div class="small" id="dayInfo" style="margin-top:4px"></div>
     <p class="hint">Tap below and choose <b>Photo Library</b> (not Choose File). Tap each photo so it gets a check mark, or slide your finger across a row to check many at once, then tap <b>Add</b>. You can come back and add more, up to 150.</p>
     <label class="btn" for="fileInput" id="pickLabel">Choose photos</label>
-    <input id="fileInput" type="file" accept="image/heic,image/heif,image/jpeg,image/png,image/webp" multiple class="hidden">
+    <input id="fileInput" type="file" accept="image/heic,image/heif,.heic,.heif,image/jpeg,image/png,image/webp" multiple class="hidden">
     <div id="pickInfo" class="hint"></div>
     <button class="btn secondary hidden" id="includeSeen" style="padding:10px"></button>
     <button class="btn secondary hidden" id="clearPhotos" style="padding:10px">Clear all photos</button>
@@ -508,10 +508,41 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ---------------- images ---------------- */
 async function decodeFile(file){
-  const url = URL.createObjectURL(file);
+  const name = file.name || "this photo";
+  try { return await decodeBlob(file); } catch (e) {}
+  // iPhone photos (HEIC) open natively on iPhone and Mac; Chrome and Edge on Windows need a converter
+  if (!looksHeic(file)) throw new Error("Can't open " + name);
+  try { return await decodeBlob(await heicToJpeg(file)); }
+  catch (e) { throw new Error("Can't open " + name); }
+}
+async function decodeBlob(blob){
+  const url = URL.createObjectURL(blob);
   const img = new Image(); img.decoding = "async"; img.src = url;
-  try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw new Error("Can't open " + (file.name || "this photo")); }
+  try { await img.decode(); } catch (e) { URL.revokeObjectURL(url); throw e; }
   return { img, url, w: img.naturalWidth, h: img.naturalHeight };
+}
+function looksHeic(file){ return /hei[cf]/i.test(file.type || "") || /\.(heic|heif)$/i.test(file.name || ""); }
+/* converting is slow, so the last few results are kept: editing opens the same photo more than once */
+const heicCache = new Map();
+async function heicToJpeg(file){
+  if (heicCache.has(file)) { const b = heicCache.get(file); heicCache.delete(file); heicCache.set(file, b); return b; }
+  const conv = await Promise.race([loadHeicTo(), sleep(30000).then(() => { throw new Error("slow"); })]);
+  const blob = await conv({ blob: file, type: "image/jpeg", quality: 0.95 });
+  heicCache.set(file, blob);
+  while (heicCache.size > 6) heicCache.delete(heicCache.keys().next().value);
+  return blob;
+}
+let heicLoading = null;
+function loadHeicTo(){
+  if (window.HeicTo) return Promise.resolve(window.HeicTo);
+  if (!heicLoading) heicLoading = new Promise((res, rej) => {
+    const s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js";
+    s.onload = () => window.HeicTo ? res(window.HeicTo) : rej(new Error("no heic-to"));
+    s.onerror = () => { heicLoading = null; rej(new Error("couldn't load")); };
+    document.head.appendChild(s);
+  });
+  return heicLoading;
 }
 function scaledCanvas(src, w, h, maxEdge){
   const s = Math.min(1, maxEdge / Math.max(w, h));
