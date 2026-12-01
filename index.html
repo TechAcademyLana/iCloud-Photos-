@@ -175,6 +175,12 @@ a.btn{text-decoration:none}
         </select>
       </div>
     </div>
+    <label class="field" for="pickFor">Pick for</label>
+    <select id="pickFor">
+      <option value="best">The best shots</option>
+      <option value="variety">Variety: different places, events and subjects</option>
+    </select>
+    <div class="small" id="pickForInfo" style="margin-top:4px"></div>
     <button class="btn" id="rankBtn" disabled>Pick, edit and save my best 15</button>
     <div class="small" id="rankEstimate" style="margin-top:6px;text-align:center"></div>
     <div class="err" id="rankErr"></div>
@@ -697,8 +703,9 @@ function estimateText(){
   const [pi, po] = PRICES[pickModel()] || [2, 10];
   const [ei, eo] = PRICES[editModel()] || [4, 20];
   const batches = Math.ceil(n / BATCH), k = Math.min(BEST, a.filter(p => !p.done).length);
-  const inTok = n * 290 + batches * 900 + Math.min(a.length, 30) * 290 + 600;
-  const outTok = n * 45 + batches * 1500 + 600;
+  const vari = pickMode() === "variety";
+  const inTok = n * 290 + batches * 900 + Math.min(a.length, 30) * 290 + 600 + (vari ? Math.min(a.length, 90) * 290 + 700 : 0);
+  const outTok = n * 45 + batches * 1500 + 600 + (vari ? 2000 : 0);
   const cost = inTok / 1e6 * pi + outTok / 1e6 * po + k * 3750 / 1e6 * ei + k * 700 / 1e6 * eo;
   return "Estimated cost for picking and editing the best " + BEST + ": about $" + Math.max(0.01, cost).toFixed(2);
 }
@@ -764,7 +771,12 @@ async function photoGps(file){
 }
 
 /* ---------------- best 15: score, pick one per scene, edit, save ---------------- */
-const BEST = 15, MIN_SCORE = 40;
+const BEST = 15, MIN_SCORE = 40, VARIETY_MIN = 25;   // variety mode keeps flawed-but-fixable photos; blurry and accidental ones still score under 25
+const pickMode = () => $("pickFor").value === "variety" ? "variety" : "best";
+const VARIETY_SCHEMA = {
+  type: "object", additionalProperties: false, required: ["picks"],
+  properties: { picks: { type: "array", items: { type: "integer" } } }
+};
 const SYS_PICK = "You are an experienced travel photo editor helping one person choose the best photos from their own trip to edit and post. Be honest, specific and consistent.";
 const SCENE_SCHEMA = {
   type: "object", additionalProperties: false, required: ["duplicates"],
@@ -944,7 +956,8 @@ function buildQueue(){
     if (twin) { p.similar = twin.id; continue; }
     keepers.push(p);
   }
-  let q = keepers.filter(p => p.done || p.score >= MIN_SCORE);
+  const minScore = pickMode() === "variety" ? VARIETY_MIN : MIN_SCORE;
+  let q = keepers.filter(p => p.done || p.score >= minScore);
   if (!q.some(p => !p.done)) q = q.concat(keepers.filter(p => !p.done).slice(0, 3));   // nothing strong: still offer the top few
   S.queue = q.sort((x, y) => y.score - x.score);
 }
@@ -980,6 +993,31 @@ async function sceneCheck(n){
     }
     fresh.forEach(p => { p.checked = true; });
   }
+}
+
+/* variety mode: from the usable photos, choose a set that covers the most places, events and subjects */
+async function varietyPick(n){
+  const kept = S.queue.filter(p => p.done).slice(0, 60);
+  const pool = S.queue.filter(p => !p.done).slice(0, Math.max(n, 90 - kept.length));
+  if (pool.length <= n) return;   // nothing to choose between
+  stopped();
+  busy(true, "Choosing a mix of places, events and subjects…", 0.92);
+  const content = [{ type: "text", text: contextLine() + "\n\nThese are usable photos from the trip. Choose the " + n + " that together show the most different locations, events and subjects: " +
+    "places and views, people, food, street life, buildings, nature, small details, moments. Don't judge light, color, tilt or framing; those get fixed in the edit. " +
+    "Skip only photos that are blurry, out of focus or accidental. Never choose two of the same scene or moment. " +
+    (kept.length ? "Photos marked KEPT are already chosen: pick ones that show things the KEPT photos don't, and never choose a KEPT photo. " : "") +
+    "Return the ids you choose, most worth posting first." }];
+  for (const p of kept.concat(pool)) {
+    content.push({ type: "text", text: "Photo " + p.id + (p.done ? " (KEPT)" : "") });
+    content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: p.b64 } });
+  }
+  const out = await callClaude({ system: SYS_PICK, content, schema: VARIETY_SCHEMA, maxTokens: 16000 });
+  const chosen = [];
+  for (const id of (out.picks || [])) {
+    const p = pool.find(x => x.id === num(id, -1));
+    if (p && !chosen.includes(p)) chosen.push(p);
+  }
+  if (chosen.length) S.queue = chosen.concat(S.queue.filter(p => !chosen.includes(p)));
 }
 
 async function editOne(p, style, keepLoc, edge, name){
@@ -1019,6 +1057,7 @@ async function editOne(p, style, keepLoc, edge, name){
 
 async function editBatch(n){
   await sceneCheck(n);
+  if (pickMode() === "variety") await varietyPick(n);
   const todo = S.queue.filter(p => !p.done).slice(0, n);
   if (!todo.length) { busy(false); renderBatch(); toast("No more good ones left in these photos."); return 0; }
   // photos already saved from earlier rounds don't need to stay in memory
@@ -1743,7 +1782,15 @@ $("saveKey").onclick = async () => {
 $("cancelBtn").onclick = () => { S.cancelled = true; S.aborts.forEach(a => { try { a.abort(); } catch (e) {} }); try { S.abort && S.abort.abort(); } catch (e) {} if (!S.batchRunning) busy(false); else busy(true, "Stopping…", 1); };
 
 /* remember choices */
-["dest", "style", "locInput"].forEach(id => { const v = store.get(id, ""); if (v) $(id).value = v; $(id).addEventListener("change", () => store.set(id, $(id).value)); });
+["dest", "style", "locInput", "pickFor"].forEach(id => { const v = store.get(id, ""); if (v) $(id).value = v; $(id).addEventListener("change", () => store.set(id, $(id).value)); });
+function renderPickFor(){
+  const v = pickMode() === "variety";
+  $("pickForInfo").textContent = v ? "Covers as many different places, events and subjects as it can. Dark, flat or tilted photos still count, since the edit fixes those. Only blurry or accidental shots are skipped." : "The strongest photos, one per scene.";
+  $("rankBtn").textContent = v ? "Pick, edit and save a mix of 15" : "Pick, edit and save my best 15";
+  $("rankEstimate").textContent = estimateText();
+}
+$("pickFor").addEventListener("change", renderPickFor);
+renderPickFor();
 
 /* start */
 /* keep the key safe: save as soon as it's pasted, keep a second copy, and warn if this browser won't keep it */
